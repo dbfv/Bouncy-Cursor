@@ -6,12 +6,14 @@ namespace BounceCursor
     public class MouseHook : IDisposable
     {
         private const int WH_MOUSE_LL = 14;
+        private const int WM_MOUSEMOVE = 0x0200;
         private const int WM_LBUTTONDOWN = 0x0201;
         private const int WM_LBUTTONUP = 0x0202;
 
         private readonly LowLevelMouseProc _proc;
         private IntPtr _hookId = IntPtr.Zero;
 
+        public event Action? Moved;
         public event Action<int, int>? LeftButtonDown;
         public event Action<int, int>? LeftButtonUp;
 
@@ -28,7 +30,11 @@ namespace BounceCursor
 
         private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
         {
-            if (nCode >= 0)
+            if (nCode >= 0 && wParam == (IntPtr)WM_MOUSEMOVE)
+            {
+                Moved?.Invoke();
+            }
+            else if (nCode >= 0)
             {
                 var hookStruct = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
                 if (wParam == (IntPtr)WM_LBUTTONDOWN)

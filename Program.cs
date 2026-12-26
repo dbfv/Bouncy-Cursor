@@ -57,17 +57,16 @@ namespace BounceCursor
                 e.Handled = true;
             };
 
-            // Nap truoc (warm-up) cursor goc o mot background thread, KHONG chan UI thread.
-            // Quan trong khi may khoi dong thang ra man hinh ngoai: theme con tro cua
-            // Windows co the chua san sang ngay luc app vua chay, nen viec nap va kiem
-            // chung cursor goc duoc lam o day (co tu thu lai) truoc khi nguoi dung kip
-            // click chuot lan dau.
-            _ = System.Threading.Tasks.Task.Run(CursorAnimator.WarmUp);
+            // Nap truoc cursor goc ngay khi UI thread ranh, de lan click dau tien khong bi khung.
+            // Neu theme chua san sang (vua khoi dong may), lan click sau se tu nap lai.
+            app.Dispatcher.BeginInvoke(CursorAnimator.WarmUp, System.Windows.Threading.DispatcherPriority.Background);
 
             var bounce = new CursorBounceEffect();
             var hook = new MouseHook();
             hook.LeftButtonDown += (x, y) => app.Dispatcher.Invoke(() => bounce.OnPress());
             hook.LeftButtonUp += (x, y) => app.Dispatcher.Invoke(() => bounce.OnRelease());
+            // Vi tri con tro chi duoc cap nhat sau khi hook tra ve, nen phai doi roi moi di chuyen overlay.
+            hook.Moved += () => { if (CursorAnimator.OverlayVisible) app.Dispatcher.BeginInvoke(CursorAnimator.FollowPointer, System.Windows.Threading.DispatcherPriority.Send); };
             hook.Start();
 
             var trayIcon = new NotifyIcon

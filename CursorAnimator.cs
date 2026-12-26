@@ -1,10 +1,11 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
-using System.Threading;
-using System.Threading.Tasks;
+using Microsoft.Win32;
 
 namespace BounceCursor
 {
@@ -21,16 +22,40 @@ namespace BounceCursor
         private const uint IDC_IBEAM = 32513;
 
         private const uint SPI_SETCURSORS = 0x0057;
+        private const uint IMAGE_CURSOR = 2;
+        private const uint LR_LOADFROMFILE = 0x0010;
+        private const uint LR_COPYFROMRESOURCE = 0x4000;
+        private const int SM_CXCURSOR = 13;
+        private const uint MONITOR_DEFAULTTONEAREST = 2;
+        private const int MDT_EFFECTIVE_DPI = 0;
+        private const uint GA_ROOT = 2;
+        private const uint ZBID_DESKTOP = 1;
+        private const int QUNS_RUNNING_D3D_FULL_SCREEN = 3;
+        private const int OverlayDelayMs = 25;
+        private const int MaxImageSize = 1024;
 
-        // The "pristine" base handles used as a source for scaling. We dynamically reload
-        // these if they aren't loaded correctly on startup (e.g. cold boot to external monitor).
-        private static IntPtr _origArrowHandle = IntPtr.Zero;
-        private static IntPtr _origHandHandle = IntPtr.Zero;
-        private static IntPtr _origIBeamHandle = IntPtr.Zero;
+        /// <summary>Identifies a loaded image; any change (theme, pointer size, monitor) forces a reload.</summary>
+        private readonly record struct SourceKey(string Path, DateTime Modified, int Size, int DisplaySize)
+        {
+            public int RenderSize => Math.Max(Size, DisplaySize);
+        }
+        private sealed record CursorSource(SourceKey Key, Bitmap Image, double HotspotX, double HotspotY);
+        private sealed record ThemeEntry(string Path, DateTime Modified);
 
-        private static volatile bool _baseCursorsReady;
-        private static readonly object _initLock = new();
-        private static bool _reWarmSubscribed;
+        // Everything below is only touched from the UI thread.
+        private static readonly Dictionary<CursorKind, CursorSource> _sources = new();
+        private static readonly Dictionary<CursorKind, ThemeEntry> _theme = new();
+        private static int _baseSize = CursorSizing.DefaultBaseSize;
+        private static (CursorKind Kind, double Scale, SourceKey Key)? _applied;
+
+        // On monitors where Windows would stretch the system cursor, it is made invisible and an
+        // overlay window shows the animation instead.
+        private static readonly CursorOverlay _overlay = new();
+        private static (CursorKind Kind, double Scale, SourceKey Key)? _overlayImage;
+        private static CursorKind _hiddenCursor = CursorKind.None;
+        private static long _overlayShownAt;
+        private static bool _exclusiveFullscreen;
+        private static uint? _lastBand;
 
         private static readonly string LogPath =
             Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "cursor-debug.log");
@@ -53,485 +78,453 @@ namespace BounceCursor
             return CursorKind.None;
         }
 
+        /// <summary>
+        /// Shows the cursor at the given animation scale, prepared for the monitor the pointer is on.
+        /// Cheap when nothing changed, so it can be polled while the button is held.
+        /// </summary>
         public static void ApplyScale(CursorKind kind, double scale)
         {
             if (kind == CursorKind.None) return;
 
-            if (!_baseCursorsReady)
-            {
-                // Not ready (warming up or failed) -> skip this frame rather than setting an invalid cursor.
-                return;
-            }
+            CursorSource? source = GetSource(kind);
+            if (source == null) return;
 
-            uint ocrId = OCR_NORMAL;
-            IntPtr baseCursor = _origArrowHandle;
+            if (CanUseOverlay(source.Key) && ApplyOverlay(kind, source, scale)) return;
 
-            if (kind == CursorKind.Arrow) { ocrId = OCR_NORMAL; baseCursor = _origArrowHandle; }
-            else if (kind == CursorKind.Hand) { ocrId = OCR_HAND; baseCursor = _origHandHandle; }
-            else if (kind == CursorKind.IBeam) { ocrId = OCR_IBEAM; baseCursor = _origIBeamHandle; }
-
-            if (baseCursor == IntPtr.Zero) return;
-
-            IntPtr scaled = BuildScaledCursor(baseCursor, scale);
-            if (scaled != IntPtr.Zero)
-            {
-                SetSystemCursor(scaled, ocrId);
-            }
-            else
-            {
-                Log($"ApplyScale: BuildScaledCursor failed (kind={kind}, scale={scale:0.00}). Marking as not ready and re-arming.");
-                _baseCursorsReady = false;
-                _ = Task.Run(EnsureBaseCursorsLoaded);
-            }
+            ApplySystemCursor(kind, source, scale);
+            _overlay.Hide();
         }
 
-        public static void RestoreAll() =>
+        public static bool OverlayVisible => _overlay.Visible;
+
+        /// <summary>Keeps the overlay under the pointer between animation frames.</summary>
+        public static void FollowPointer()
+        {
+            if (_overlay.Visible && GetCursorPos(out POINT pt)) _overlay.ShowAt(pt.x, pt.y);
+        }
+
+        private static void ApplySystemCursor(CursorKind kind, CursorSource source, double scale)
+        {
+            var state = (kind, scale, source.Key);
+            if (_applied == state) return;
+
+            if (ReplaceSystemCursor(kind, BuildCursor(source, scale)))
+            {
+                _applied = state;
+                _hiddenCursor = CursorKind.None;
+            }
+            else Log($"ApplySystemCursor: failed (kind={kind}, scale={scale:0.00}).");
+        }
+
+        private static bool ReplaceSystemCursor(CursorKind kind, IntPtr cursor)
+        {
+            if (cursor == IntPtr.Zero) return false;
+            // SetSystemCursor takes ownership of the handle on success.
+            if (SetSystemCursor(cursor, GetCursorId(kind))) return true;
+            DestroyIcon(cursor);
+            return false;
+        }
+
+        private static bool CanUseOverlay(SourceKey key)
+        {
+            if (key.Size == key.DisplaySize || _exclusiveFullscreen) return false; // no stretching, or not visible
+
+            // Start menu, notification center etc. live in a higher band than any normal topmost
+            // window and would cover the overlay. If the band is unknown, assume a normal window.
+            uint band = ZBID_DESKTOP;
+            try
+            {
+                if (GetCursorPos(out POINT pt) && !GetWindowBand(GetAncestor(WindowFromPoint(pt), GA_ROOT), out band)) band = ZBID_DESKTOP;
+            }
+            catch (EntryPointNotFoundException) { }
+
+            if (band != _lastBand) Log($"CanUseOverlay: window band {band} -> {(band <= ZBID_DESKTOP ? "overlay" : "system cursor")}.");
+            _lastBand = band;
+            return band <= ZBID_DESKTOP;
+        }
+
+        private static bool ApplyOverlay(CursorKind kind, CursorSource source, double scale)
+        {
+            // The app under the pointer switched to another cursor (or hid it): show just that one.
+            if (GetActiveCursorKind() != kind)
+            {
+                _overlay.Hide();
+                return true;
+            }
+
+            var state = (kind, scale, source.Key);
+            if (_overlayImage != state)
+            {
+                if (!DrawOverlay(source, scale))
+                {
+                    Log($"ApplyOverlay: failed (kind={kind}, scale={scale:0.00}).");
+                    return false;
+                }
+                _overlayImage = state;
+            }
+
+            if (!_overlay.Visible) _overlayShownAt = Environment.TickCount64;
+            GetCursorPos(out POINT pt);
+            _overlay.ShowAt(pt.x, pt.y);
+
+            // The window appears a frame later than a cursor change, so hide the real cursor only
+            // once the overlay is on screen. Otherwise the pointer would flicker.
+            if (_hiddenCursor != kind && Environment.TickCount64 - _overlayShownAt >= OverlayDelayMs
+                && ReplaceSystemCursor(kind, BuildInvisibleCursor()))
+            {
+                _hiddenCursor = kind;
+                _applied = null;
+            }
+            return true;
+        }
+
+        private static bool DrawOverlay(CursorSource source, double scale)
+        {
+            int size = source.Key.DisplaySize, margin = size / 4; // room for the bounce past 100%
+            int hotX = ScaleHotspot(source.HotspotX, source.Image.Width, size);
+            int hotY = ScaleHotspot(source.HotspotY, source.Image.Height, size);
+
+            using Bitmap frame = RenderFrame(source.Image, size + 2 * margin, size, hotX + margin, hotY + margin, hotX, hotY, scale);
+            IntPtr hBitmap = CreateColorBitmap(frame, PixelFormat.Format32bppPArgb);
+            if (hBitmap == IntPtr.Zero) return false;
+            try { return _overlay.SetImage(hBitmap, frame.Width, hotX + margin, hotY + margin); }
+            finally { DeleteObject(hBitmap); }
+        }
+
+        private static IntPtr BuildInvisibleCursor()
+        {
+            const int size = 32;
+            using var empty = new Bitmap(size, size, PixelFormat.Format32bppArgb);
+            return CreateCursorHandle(empty, 0, 0, 0xFF);
+        }
+
+        public static void RestoreAll()
+        {
             SystemParametersInfo(SPI_SETCURSORS, 0, IntPtr.Zero, 0);
+            _applied = null;
+            _hiddenCursor = CursorKind.None;
+            _overlay.Hide();
+        }
 
         /// <summary>
-        /// Called once at startup (on background thread) to "warm up" the base cursor cache 
-        /// before the user can click. Retries automatically if the Windows cursor theme 
-        /// isn't fully ready yet (e.g. during immediate external monitor boot sequence).
+        /// Re-reads the user's cursor theme and pointer size. Called on every press, so changes made
+        /// in Windows Settings (or a theme that was not ready at boot) are always picked up.
         /// </summary>
+        public static void RefreshSettings()
+        {
+            _baseSize = CursorSizing.DefaultBaseSize;
+            _theme.Clear();
+            _exclusiveFullscreen = SHQueryUserNotificationState(out int state) == 0 && state == QUNS_RUNNING_D3D_FULL_SCREEN;
+            try
+            {
+                using RegistryKey? key = Registry.CurrentUser.OpenSubKey(@"Control Panel\Cursors");
+                if (key == null) return;
+
+                if (key.GetValue("CursorBaseSize") is int size && size > 0) _baseSize = size;
+
+                foreach (CursorKind kind in new[] { CursorKind.Arrow, CursorKind.Hand, CursorKind.IBeam })
+                {
+                    string path = Environment.ExpandEnvironmentVariables(key.GetValue(kind.ToString()) as string ?? "").Trim('"');
+                    // Windows rewrites the same file when the pointer color/size changes, hence the timestamp.
+                    if (File.Exists(path)) _theme[kind] = new ThemeEntry(path, File.GetLastWriteTimeUtc(path));
+                }
+            }
+            catch (Exception ex)
+            {
+                Log($"RefreshSettings: {ex.Message}");
+            }
+        }
+
+        /// <summary>Loads all cursors up front so the first click does not hitch.</summary>
         public static void WarmUp()
         {
-            EnsureBaseCursorsLoaded();
+            RefreshSettings();
+            GetSource(CursorKind.Arrow);
+            GetSource(CursorKind.Hand);
+            GetSource(CursorKind.IBeam);
+        }
 
-            // Re-warm when display settings / DPI change to ensure we get the best pristine cursor.
-            if (!_reWarmSubscribed)
+        private static uint GetCursorId(CursorKind kind) => kind switch
+        {
+            CursorKind.Hand => OCR_HAND,
+            CursorKind.IBeam => OCR_IBEAM,
+            _ => OCR_NORMAL
+        };
+
+        private static CursorSource? GetSource(CursorKind kind)
+        {
+            // Windows treats a cursor passed to SetSystemCursor as made for the system DPI and stretches
+            // it itself on other monitors. So the bitmap must have the system-DPI size, while its
+            // content is prepared for the size it will be displayed at.
+            int systemDpi = (int)GetDpiForSystem(), monitorDpi = GetPointerMonitorDpi(systemDpi);
+            int size = GetCursorSize(systemDpi), displaySize = GetCursorSize(monitorDpi);
+            _theme.TryGetValue(kind, out ThemeEntry? theme);
+            var key = new SourceKey(theme?.Path ?? "", theme?.Modified ?? default, size, displaySize);
+
+            _sources.TryGetValue(kind, out CursorSource? cached);
+            if (cached?.Key == key) return cached;
+
+            CursorSource? loaded = null;
+            if (theme != null) loaded = ReadSource(LoadThemeCursor(theme.Path, key.RenderSize), key);
+            loaded ??= ReadSource(CopyLiveCursor(kind, key.RenderSize), key);
+
+            // On failure keep using the previous image; the next call retries.
+            if (loaded == null)
             {
-                _reWarmSubscribed = true;
+                Log($"GetSource: could not load {kind} at {key.RenderSize}px (system dpi={systemDpi}, monitor dpi={monitorDpi}, base={_baseSize}, file='{key.Path}').");
+                return cached;
+            }
+
+            Log($"GetSource: {kind} {loaded.Image.Width}px image for {size}px cursor shown at {displaySize}px (system dpi={systemDpi}, monitor dpi={monitorDpi}, base={_baseSize}, file='{key.Path}').");
+            cached?.Image.Dispose();
+            _sources[kind] = loaded;
+            return loaded;
+        }
+
+        private static int GetCursorSize(int dpi) =>
+            CursorSizing.GetTargetSize(_baseSize, dpi, GetSystemMetricsForDpi(SM_CXCURSOR, (uint)dpi));
+
+        private static int GetPointerMonitorDpi(int fallback) =>
+            GetCursorPos(out POINT pt)
+            && GetDpiForMonitor(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, out uint dpi, out _) == 0
+            && dpi > 0 ? (int)dpi : fallback;
+
+        /// <summary>Loads the best frame of a theme file at its native size, so it is resampled only once.</summary>
+        private static IntPtr LoadThemeCursor(string path, int target)
+        {
+            int size = 0;
+            try { size = CursorSizing.PickFrameSize(CursorSizing.ReadCurFrameSizes(File.ReadAllBytes(path)), target); }
+            catch (Exception ex) { Log($"LoadThemeCursor: {path}: {ex.Message}"); }
+
+            if (size == 0) size = target; // .ani: let Windows choose the frame
+            return LoadImage(IntPtr.Zero, path, IMAGE_CURSOR, size, size, LR_LOADFROMFILE);
+        }
+
+        /// <summary>Used when the theme has no file for this cursor (the built-in Windows cursors).</summary>
+        private static IntPtr CopyLiveCursor(CursorKind kind, int target)
+        {
+            // Never use one of our own shrunken frames as the source.
+            if (_applied != null || _hiddenCursor != CursorKind.None) RestoreAll();
+
+            IntPtr live = LoadCursor(IntPtr.Zero, (IntPtr)GetCursorId(kind));
+            if (live == IntPtr.Zero) return IntPtr.Zero;
+
+            IntPtr copy = CopyImage(live, IMAGE_CURSOR, target, target, LR_COPYFROMRESOURCE);
+            return copy != IntPtr.Zero ? copy : CopyIcon(live);
+        }
+
+        /// <summary>Extracts the image and hotspot, and destroys the handle.</summary>
+        private static CursorSource? ReadSource(IntPtr hCursor, SourceKey key)
+        {
+            if (hCursor == IntPtr.Zero) return null;
+            try
+            {
+                if (!GetIconInfo(hCursor, out ICONINFO info)) return null;
                 try
                 {
-                    Microsoft.Win32.SystemEvents.DisplaySettingsChanged += (_, _) =>
-                    {
-                        Log("DisplaySettingsChanged: resetting _baseCursorsReady and reloading base cursors.");
-                        _baseCursorsReady = false;
-                        _ = Task.Run(EnsureBaseCursorsLoaded);
-                    };
+                    Bitmap? image = ExtractBitmap(info);
+                    return image == null ? null : new CursorSource(key, image, info.xHotspot, info.yHotspot);
                 }
-                catch (Exception ex)
+                finally
                 {
-                    Log($"WarmUp: Failed to subscribe to DisplaySettingsChanged ({ex.Message}).");
+                    if (info.hbmColor != IntPtr.Zero) DeleteObject(info.hbmColor);
+                    if (info.hbmMask != IntPtr.Zero) DeleteObject(info.hbmMask);
                 }
-            }
-        }
-
-        private static void EnsureBaseCursorsLoaded()
-        {
-            if (_baseCursorsReady) return;
-
-            lock (_initLock)
-            {
-                if (_baseCursorsReady) return;
-
-                const int maxAttempts = 8;
-                const int delayMs = 300;
-
-                for (int attempt = 1; attempt <= maxAttempts; attempt++)
-                {
-                    IntPtr arrow = CopyIcon(LoadCursor(IntPtr.Zero, (IntPtr)IDC_ARROW));
-                    IntPtr hand = CopyIcon(LoadCursor(IntPtr.Zero, (IntPtr)IDC_HAND));
-                    IntPtr ibeam = CopyIcon(LoadCursor(IntPtr.Zero, (IntPtr)IDC_IBEAM));
-
-                    bool arrowOk = IsCursorSane(arrow, out string arrowInfo);
-                    bool handOk = IsCursorSane(hand, out string handInfo);
-                    bool ibeamOk = IsCursorSane(ibeam, out string ibeamInfo);
-
-                    Log($"EnsureBaseCursorsLoaded attempt {attempt}/{maxAttempts}: System DPI={GetDpiForSystem()} | arrow: {arrowInfo} | hand: {handInfo} | ibeam: {ibeamInfo}");
-
-                    if (arrowOk && handOk && ibeamOk)
-                    {
-                        IntPtr arrowVal = ValidateAndKeepCursor(arrow, out string arrowValInfo);
-                        IntPtr handVal = ValidateAndKeepCursor(hand, out string handValInfo);
-                        IntPtr ibeamVal = ValidateAndKeepCursor(ibeam, out string ibeamValInfo);
-
-                        DestroyIcon(arrow);
-                        DestroyIcon(hand);
-                        DestroyIcon(ibeam);
-
-                        Log($"EnsureBaseCursorsLoaded attempt {attempt}: validation -> arrow: {arrowValInfo} | hand: {handValInfo} | ibeam: {ibeamValInfo}");
-
-                        if (arrowVal != IntPtr.Zero && handVal != IntPtr.Zero && ibeamVal != IntPtr.Zero)
-                        {
-                            if (_origArrowHandle != IntPtr.Zero) DestroyIcon(_origArrowHandle);
-                            if (_origHandHandle != IntPtr.Zero) DestroyIcon(_origHandHandle);
-                            if (_origIBeamHandle != IntPtr.Zero) DestroyIcon(_origIBeamHandle);
-
-                            _origArrowHandle = arrowVal;
-                            _origHandHandle = handVal;
-                            _origIBeamHandle = ibeamVal;
-                            _baseCursorsReady = true;
-                            Log("EnsureBaseCursorsLoaded: OK, base cursors are ready.");
-                            return;
-                        }
-
-                        if (arrowVal != IntPtr.Zero) DestroyIcon(arrowVal);
-                        if (handVal != IntPtr.Zero) DestroyIcon(handVal);
-                        if (ibeamVal != IntPtr.Zero) DestroyIcon(ibeamVal);
-
-                        Log($"EnsureBaseCursorsLoaded attempt {attempt}: Structurally sane but validation/content check failed -> retrying.");
-                    }
-                    else
-                    {
-                        if (arrow != IntPtr.Zero) DestroyIcon(arrow);
-                        if (hand != IntPtr.Zero) DestroyIcon(hand);
-                        if (ibeam != IntPtr.Zero) DestroyIcon(ibeam);
-                    }
-
-                    if (attempt < maxAttempts) Thread.Sleep(delayMs);
-                }
-
-                IntPtr fallbackArrow = CopyIcon(LoadCursor(IntPtr.Zero, (IntPtr)IDC_ARROW));
-                IntPtr fallbackHand = CopyIcon(LoadCursor(IntPtr.Zero, (IntPtr)IDC_HAND));
-                IntPtr fallbackIBeam = CopyIcon(LoadCursor(IntPtr.Zero, (IntPtr)IDC_IBEAM));
-
-                IntPtr fallbackArrowVal = ValidateAndKeepCursor(fallbackArrow, out _);
-                IntPtr fallbackHandVal = ValidateAndKeepCursor(fallbackHand, out _);
-                IntPtr fallbackIBeamVal = ValidateAndKeepCursor(fallbackIBeam, out _);
-
-                if (fallbackArrowVal != IntPtr.Zero) { _origArrowHandle = fallbackArrowVal; DestroyIcon(fallbackArrow); }
-                else { _origArrowHandle = fallbackArrow; }
-
-                if (fallbackHandVal != IntPtr.Zero) { _origHandHandle = fallbackHandVal; DestroyIcon(fallbackHand); }
-                else { _origHandHandle = fallbackHand; }
-
-                if (fallbackIBeamVal != IntPtr.Zero) { _origIBeamHandle = fallbackIBeamVal; DestroyIcon(fallbackIBeam); }
-                else { _origIBeamHandle = fallbackIBeam; }
-
-                _baseCursorsReady = true;
-                Log("EnsureBaseCursorsLoaded: Max attempts reached, using fallback handles.");
-            }
-        }
-
-        private static bool IsCursorSane(IntPtr hCursor, out string info)
-        {
-            info = "handle=NULL";
-            if (hCursor == IntPtr.Zero) return false;
-
-            if (!GetIconInfo(hCursor, out ICONINFO iconInfo))
-            {
-                info = "GetIconInfo failed";
-                return false;
-            }
-
-            try
-            {
-                bool isColor = iconInfo.hbmColor != IntPtr.Zero;
-                IntPtr srcBmp = isColor ? iconInfo.hbmColor : iconInfo.hbmMask;
-                if (srcBmp == IntPtr.Zero)
-                {
-                    info = "no bitmaps (both color and mask are null)";
-                    return false;
-                }
-
-                var bmpInfo = new BITMAP();
-                if (GetObject(srcBmp, Marshal.SizeOf<BITMAP>(), ref bmpInfo) == 0)
-                {
-                    info = "GetObject failed";
-                    return false;
-                }
-
-                int width = bmpInfo.bmWidth;
-                int height = bmpInfo.bmHeight;
-                if (!isColor)
-                {
-                    if (height % 2 != 0)
-                    {
-                        info = $"monochrome but bmHeight is odd ({height}) -> abnormal";
-                        return false;
-                    }
-                    height /= 2;
-                }
-
-                info = $"{(isColor ? "color" : "mono")} {width}x{height}";
-                return width is > 0 and <= 256 && height is > 0 and <= 256;
             }
             finally
             {
-                if (iconInfo.hbmColor != IntPtr.Zero) DeleteObject(iconInfo.hbmColor);
-                if (iconInfo.hbmMask != IntPtr.Zero) DeleteObject(iconInfo.hbmMask);
+                DestroyIcon(hCursor);
             }
         }
 
-        private static IntPtr ValidateAndKeepCursor(IntPtr rawCursor, out string info)
+        private static IntPtr BuildCursor(CursorSource source, double scale)
         {
-            info = "handle=NULL";
-            if (rawCursor == IntPtr.Zero) return IntPtr.Zero;
+            int size = source.Key.Size, renderSize = source.Key.RenderSize;
+            int hotX = ScaleHotspot(source.HotspotX, source.Image.Width, size);
+            int hotY = ScaleHotspot(source.HotspotY, source.Image.Height, size);
 
-            if (!GetIconInfo(rawCursor, out ICONINFO iconInfo))
-            {
-                info = "GetIconInfo failed";
-                return IntPtr.Zero;
-            }
+            // Where the hotspot ends up once Windows has stretched the bitmap to the display size.
+            int renderHotX = ScaleHotspot(hotX, size, renderSize), renderHotY = ScaleHotspot(hotY, size, renderSize);
+            double contentHotX = source.HotspotX * renderSize / source.Image.Width;
+            double contentHotY = source.HotspotY * renderSize / source.Image.Height;
+            // Shift by whole pixels only, so the image is not blurred.
+            contentHotX = renderHotX - Math.Round(renderHotX - contentHotX);
+            contentHotY = renderHotY - Math.Round(renderHotY - contentHotY);
 
+            using Bitmap rendered = RenderFrame(source.Image, renderSize, renderSize, renderHotX, renderHotY, contentHotX, contentHotY, scale);
+            using Bitmap? shrunk = renderSize > size ? ShrinkForStretch(rendered, size) : null;
+            return CreateCursorHandle(shrunk ?? rendered, hotX, hotY, 0);
+        }
+
+        private static IntPtr CreateCursorHandle(Bitmap image, int hotX, int hotY, byte maskFill)
+        {
+            IntPtr hColor = CreateColorBitmap(image, PixelFormat.Format32bppArgb); // cursors use straight alpha
+            IntPtr hMask = CreateMask(image.Width, image.Height, maskFill);
             try
             {
-                using var srcBmp = ExtractColorBitmap(iconInfo);
-                if (srcBmp == null)
-                {
-                    info = "failed to extract bitmap";
-                    return IntPtr.Zero;
-                }
+                if (hColor == IntPtr.Zero || hMask == IntPtr.Zero) return IntPtr.Zero;
 
-                if (!HasVisibleContent(srcBmp))
-                {
-                    info = $"bitmap {srcBmp.Width}x{srcBmp.Height} has NO CONTENT (transparent) -> possible driver glitch";
-                    return IntPtr.Zero;
-                }
-
-                info = $"Valid {srcBmp.Width}x{srcBmp.Height}";
-                return CopyIcon(rawCursor);
+                var info = new ICONINFO { fIcon = false, xHotspot = hotX, yHotspot = hotY, hbmColor = hColor, hbmMask = hMask };
+                return CreateIconIndirect(ref info);
             }
             finally
             {
-                if (iconInfo.hbmColor != IntPtr.Zero) DeleteObject(iconInfo.hbmColor);
-                if (iconInfo.hbmMask != IntPtr.Zero) DeleteObject(iconInfo.hbmMask);
+                if (hColor != IntPtr.Zero) DeleteObject(hColor);
+                if (hMask != IntPtr.Zero) DeleteObject(hMask);
             }
         }
 
-        private static bool HasVisibleContent(Bitmap bmp)
+        private static int ScaleHotspot(double hotspot, int from, int to) =>
+            Math.Min(to - 1, (int)Math.Round(hotspot * to / from));
+
+        private static Bitmap ShrinkForStretch(Bitmap image, int size)
         {
-            var data = bmp.LockBits(new Rectangle(0, 0, bmp.Width, bmp.Height),
-                ImageLockMode.ReadOnly, PixelFormat.Format32bppPArgb);
-            try
-            {
-                int byteCount = data.Stride * bmp.Height;
-                byte[] buffer = new byte[byteCount];
-                Marshal.Copy(data.Scan0, buffer, 0, byteCount);
+            byte[] pixels = new byte[image.Width * image.Height * 4];
+            var data = image.LockBits(new Rectangle(0, 0, image.Width, image.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppPArgb);
+            Marshal.Copy(data.Scan0, pixels, 0, pixels.Length);
+            image.UnlockBits(data);
 
-                for (int i = 3; i < byteCount; i += 4) // Alpha channel
-                {
-                    if (buffer[i] > 20) return true;
-                }
-                return false;
-            }
-            finally
-            {
-                bmp.UnlockBits(data);
-            }
-        }
+            pixels = CursorResampler.ShrinkForStretch(pixels, image.Width, size);
 
-        private static IntPtr BuildScaledCursor(IntPtr hCursor, double scale)
-        {
-            if (!GetIconInfo(hCursor, out ICONINFO info)) return IntPtr.Zero;
-            IntPtr result = IntPtr.Zero;
-
-            try
-            {
-                using var colorBmp = ExtractColorBitmap(info);
-                if (colorBmp == null) return IntPtr.Zero;
-
-                int destW = (int)Math.Round(colorBmp.Width * scale);
-                int destH = (int)Math.Round(colorBmp.Height * scale);
-                int offsetX = (int)Math.Round(info.xHotspot * (1.0 - scale));
-                int offsetY = (int)Math.Round(info.yHotspot * (1.0 - scale));
-
-                // Crucial: Format32bppPArgb tells GDI+ that colors are already pre-multiplied.
-                // This eliminates the dark halo / jagged edges ("vỡ nét") during downscaling.
-                using var canvas = new Bitmap(colorBmp.Width, colorBmp.Height, PixelFormat.Format32bppPArgb);
-                using (var g = Graphics.FromImage(canvas))
-                {
-                    g.Clear(Color.Transparent);
-
-                    g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
-                    g.CompositingQuality = System.Drawing.Drawing2D.CompositingQuality.HighQuality;
-                    g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.Half;
-
-                    using var attributes = new System.Drawing.Imaging.ImageAttributes();
-                    attributes.SetWrapMode(System.Drawing.Drawing2D.WrapMode.TileFlipXY);
-
-                    var destRect = new Rectangle(offsetX, offsetY, destW, destH);
-                    g.DrawImage(colorBmp, destRect, 0, 0, colorBmp.Width, colorBmp.Height, GraphicsUnit.Pixel, attributes);
-                }
-
-                IntPtr hColorArgb = CreatePremultipliedHBitmap(canvas);
-                IntPtr hMaskNew = CreateMatchingMask(canvas.Width, canvas.Height);
-
-                var newInfo = new ICONINFO
-                {
-                    fIcon = false,
-                    xHotspot = info.xHotspot,
-                    yHotspot = info.yHotspot,
-                    hbmColor = hColorArgb,
-                    hbmMask = hMaskNew
-                };
-                result = CreateIconIndirect(ref newInfo);
-                DeleteObject(hColorArgb);
-                DeleteObject(hMaskNew);
-            }
-            finally
-            {
-                if (info.hbmColor != IntPtr.Zero) DeleteObject(info.hbmColor);
-                if (info.hbmMask != IntPtr.Zero) DeleteObject(info.hbmMask);
-            }
+            var result = new Bitmap(size, size, PixelFormat.Format32bppPArgb);
+            data = result.LockBits(new Rectangle(0, 0, size, size), ImageLockMode.WriteOnly, PixelFormat.Format32bppPArgb);
+            Marshal.Copy(pixels, 0, data.Scan0, pixels.Length);
+            result.UnlockBits(data);
             return result;
         }
 
-        private static Bitmap? ExtractColorBitmap(ICONINFO info)
+        /// <summary>
+        /// Draws the image at size * scale into a square canvas, with the image's own hotspot
+        /// (contentHot, at 100%) placed on the canvas hotspot.
+        /// </summary>
+        private static Bitmap RenderFrame(Bitmap image, int canvasSize, int size, int hotX, int hotY, double contentHotX, double contentHotY, double scale)
         {
-            bool isColor = info.hbmColor != IntPtr.Zero;
-            IntPtr srcBmp = isColor ? info.hbmColor : info.hbmMask;
-            if (srcBmp == IntPtr.Zero) return null;
+            // The straight-alpha source is blended into a premultiplied canvas, so transparent
+            // pixels do not bleed their color into the edges.
+            var canvas = new Bitmap(canvasSize, canvasSize, PixelFormat.Format32bppPArgb);
+            using var g = Graphics.FromImage(canvas);
+            g.Clear(Color.Transparent);
+            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            g.CompositingQuality = CompositingQuality.HighQuality;
+            g.PixelOffsetMode = PixelOffsetMode.Half;
 
-            var bmpInfo = new BITMAP();
-            if (GetObject(srcBmp, Marshal.SizeOf<BITMAP>(), ref bmpInfo) == 0) return null;
+            using var attributes = new ImageAttributes();
+            attributes.SetWrapMode(WrapMode.TileFlipXY);
 
-            int width = bmpInfo.bmWidth;
-            int height = bmpInfo.bmHeight;
-
-            if (!isColor)
-            {
-                if (height % 2 != 0)
-                {
-                    Log($"ExtractColorBitmap: mono cursor but odd bmHeight ({height}) -> skipping.");
-                    return null;
-                }
-                height /= 2;
-            }
-
-            if (width <= 0 || height <= 0 || width > 256 || height > 256)
-            {
-                Log($"ExtractColorBitmap: abnormal dimensions width={width} height={height} isColor={isColor} -> skipping.");
-                return null;
-            }
-
-            return isColor ? ExtractColorArgb(srcBmp, width, height) : ExtractMonochromeArgb(srcBmp, width, height);
+            // Fractional coordinates keep the motion smooth on small cursors.
+            float x = (float)(hotX - contentHotX * scale), y = (float)(hotY - contentHotY * scale), length = (float)(size * scale);
+            PointF[] dest = { new(x, y), new(x + length, y), new(x, y + length) };
+            g.DrawImage(image, dest, new RectangleF(0, 0, image.Width, image.Height), GraphicsUnit.Pixel, attributes);
+            return canvas;
         }
 
-        private static Bitmap? ExtractColorArgb(IntPtr hbm, int width, int height)
+        private static Bitmap? ExtractBitmap(ICONINFO info)
+        {
+            bool isColor = info.hbmColor != IntPtr.Zero;
+            var bmpInfo = new BITMAP();
+            if (GetObject(isColor ? info.hbmColor : info.hbmMask, Marshal.SizeOf<BITMAP>(), ref bmpInfo) == 0) return null;
+
+            int width = bmpInfo.bmWidth;
+            int height = isColor ? bmpInfo.bmHeight : bmpInfo.bmHeight / 2;
+            if (width <= 0 || height <= 0 || width > MaxImageSize || height > MaxImageSize) return null;
+
+            // Color cursor: mask is AND only. Monochrome: AND mask on top, XOR mask below.
+            byte[]? mask = ReadPixels(info.hbmMask, width, isColor ? height : height * 2);
+            byte[]? pixels = isColor ? ReadPixels(info.hbmColor, width, height) : new byte[width * height * 4];
+            if (mask == null || pixels == null) return null;
+
+            if (!isColor) FillFromMonochrome(pixels, mask);
+            else if (!HasAlpha(pixels)) FillAlphaFromMask(pixels, mask); // old cursors without an alpha channel
+
+            if (!HasAlpha(pixels)) return null; // fully transparent: theme or driver not ready
+
+            // GetIconInfo returns straight (not premultiplied) alpha.
+            var bmp = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+            var data = bmp.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+            Marshal.Copy(pixels, 0, data.Scan0, pixels.Length);
+            bmp.UnlockBits(data);
+            return bmp;
+        }
+
+        private static bool HasAlpha(byte[] pixels)
+        {
+            for (int i = 3; i < pixels.Length; i += 4)
+                if (pixels[i] != 0) return true;
+            return false;
+        }
+
+        private static void FillAlphaFromMask(byte[] pixels, byte[] mask)
+        {
+            for (int i = 0; i < pixels.Length; i += 4)
+                pixels[i + 3] = mask[i] == 0 ? (byte)255 : (byte)0;
+        }
+
+        private static void FillFromMonochrome(byte[] pixels, byte[] mask)
+        {
+            for (int i = 0; i < pixels.Length; i += 4)
+            {
+                bool and = mask[i] != 0, xor = mask[pixels.Length + i] != 0;
+                // Inverted pixels (and + xor) cannot be expressed with alpha -> gray.
+                byte color = !xor ? (byte)0 : and ? (byte)128 : (byte)255;
+                pixels[i] = pixels[i + 1] = pixels[i + 2] = color;
+                pixels[i + 3] = and && !xor ? (byte)0 : (byte)255;
+            }
+        }
+
+        private static BITMAPINFO CreateBitmapInfo(int width, int height)
         {
             var bmi = new BITMAPINFO();
             bmi.bmiHeader.biSize = Marshal.SizeOf<BITMAPINFOHEADER>();
             bmi.bmiHeader.biWidth = width;
-            bmi.bmiHeader.biHeight = -height;
+            bmi.bmiHeader.biHeight = -height; // top-down
             bmi.bmiHeader.biPlanes = 1;
             bmi.bmiHeader.biBitCount = 32;
-            bmi.bmiHeader.biCompression = 0;
+            return bmi;
+        }
 
-            int stride = width * 4;
-            byte[] buffer = new byte[stride * height];
+        /// <summary>Reads a bitmap of any depth as 32bpp top-down BGRA.</summary>
+        private static byte[]? ReadPixels(IntPtr hbm, int width, int height)
+        {
+            BITMAPINFO bmi = CreateBitmapInfo(width, height);
+            byte[] buffer = new byte[width * height * 4];
             IntPtr hdc = GetDC(IntPtr.Zero);
             GCHandle handle = GCHandle.Alloc(buffer, GCHandleType.Pinned);
             try
             {
-                int scanLines = GetDIBits(hdc, hbm, 0, (uint)height, handle.AddrOfPinnedObject(), ref bmi, 0);
-                if (scanLines == 0) return null;
+                return GetDIBits(hdc, hbm, 0, (uint)height, handle.AddrOfPinnedObject(), ref bmi, 0) == 0 ? null : buffer;
             }
             finally
             {
                 handle.Free();
                 ReleaseDC(IntPtr.Zero, hdc);
             }
-
-            var bmp = new Bitmap(width, height, PixelFormat.Format32bppPArgb);
-            var data = bmp.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.WriteOnly, PixelFormat.Format32bppPArgb);
-            Marshal.Copy(buffer, 0, data.Scan0, buffer.Length);
-            bmp.UnlockBits(data);
-            return bmp;
         }
 
-        private static Bitmap? ExtractMonochromeArgb(IntPtr hbmMask, int width, int height)
-        {
-            var bmi = new BITMAPINFO();
-            bmi.bmiHeader.biSize = Marshal.SizeOf<BITMAPINFOHEADER>();
-            bmi.bmiHeader.biWidth = width;
-            bmi.bmiHeader.biHeight = -(height * 2); 
-            bmi.bmiHeader.biPlanes = 1;
-            bmi.bmiHeader.biBitCount = 1;
-            bmi.bmiHeader.biCompression = 0;
-
-            int maskStride = ((width + 31) / 32) * 4;
-            byte[] maskBuffer = new byte[maskStride * height * 2];
-
-            IntPtr hdc = GetDC(IntPtr.Zero);
-            GCHandle handle = GCHandle.Alloc(maskBuffer, GCHandleType.Pinned);
-            try
-            {
-                int scanLines = GetDIBits(hdc, hbmMask, 0, (uint)(height * 2), handle.AddrOfPinnedObject(), ref bmi, 0);
-                if (scanLines == 0) return null;
-            }
-            finally
-            {
-                handle.Free();
-                ReleaseDC(IntPtr.Zero, hdc);
-            }
-
-            int argbStride = width * 4;
-            byte[] argb = new byte[argbStride * height];
-
-            for (int y = 0; y < height; y++)
-            {
-                int andRowOffset = y * maskStride;
-                int xorRowOffset = (height + y) * maskStride;
-
-                for (int x = 0; x < width; x++)
-                {
-                    bool andBit = GetMaskBit(maskBuffer, andRowOffset, x);
-                    bool xorBit = GetMaskBit(maskBuffer, xorRowOffset, x);
-
-                    byte a, c;
-                    if (!andBit && !xorBit) { a = 255; c = 0; }       // Black
-                    else if (!andBit && xorBit) { a = 255; c = 255; } // White
-                    else if (andBit && !xorBit) { a = 0; c = 0; }     // Transparent
-                    else { a = 255; c = 128; }                        // Inverted -> Gray
-
-                    int i = y * argbStride + x * 4;
-                    argb[i + 0] = c; // B
-                    argb[i + 1] = c; // G
-                    argb[i + 2] = c; // R
-                    argb[i + 3] = a; // A
-                }
-            }
-
-            var bmp = new Bitmap(width, height, PixelFormat.Format32bppPArgb);
-            var data = bmp.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.WriteOnly, PixelFormat.Format32bppPArgb);
-            Marshal.Copy(argb, 0, data.Scan0, argb.Length);
-            bmp.UnlockBits(data);
-            return bmp;
-        }
-
-        private static bool GetMaskBit(byte[] buffer, int rowByteOffset, int x)
-        {
-            int byteIndex = rowByteOffset + (x / 8);
-            int bitIndex = 7 - (x % 8);
-            return (buffer[byteIndex] & (1 << bitIndex)) != 0;
-        }
-
-        private static IntPtr CreatePremultipliedHBitmap(Bitmap bmp)
+        private static IntPtr CreateColorBitmap(Bitmap bmp, PixelFormat format)
         {
             int w = bmp.Width, h = bmp.Height;
-            var bmi = new BITMAPINFO();
-            bmi.bmiHeader.biSize = Marshal.SizeOf<BITMAPINFOHEADER>();
-            bmi.bmiHeader.biWidth = w;
-            bmi.bmiHeader.biHeight = -h;
-            bmi.bmiHeader.biPlanes = 1;
-            bmi.bmiHeader.biBitCount = 32;
-            bmi.bmiHeader.biCompression = 0;
+            BITMAPINFO bmi = CreateBitmapInfo(w, h);
+            IntPtr hBitmap = CreateDIBSection(IntPtr.Zero, ref bmi, 0, out IntPtr bits, IntPtr.Zero, 0);
+            if (hBitmap == IntPtr.Zero) return IntPtr.Zero;
 
-            IntPtr hBitmap = CreateDIBSection(IntPtr.Zero, ref bmi, 0, out IntPtr ppvBits, IntPtr.Zero, 0);
-            if (hBitmap == IntPtr.Zero || ppvBits == IntPtr.Zero) return IntPtr.Zero;
-
-            var data = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppPArgb);
+            var data = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, format);
             try
             {
-                int byteCount = data.Stride * h;
-                // Since the canvas is natively PArgb, the memory layout perfectly matches 
-                // the pre-multiplied DIB requirements. We just do a direct byte copy!
-                byte[] buffer = new byte[byteCount];
-                Marshal.Copy(data.Scan0, buffer, 0, byteCount);
-                Marshal.Copy(buffer, 0, ppvBits, byteCount);
+                byte[] buffer = new byte[w * h * 4];
+                Marshal.Copy(data.Scan0, buffer, 0, buffer.Length);
+                Marshal.Copy(buffer, 0, bits, buffer.Length);
             }
             finally { bmp.UnlockBits(data); }
 
             return hBitmap;
         }
 
-        private static IntPtr CreateMatchingMask(int width, int height)
+        private static IntPtr CreateMask(int width, int height, byte fill)
         {
             int stride = ((width + 15) / 16) * 2;
-            byte[] zeroBits = new byte[stride * height];
-            GCHandle handle = GCHandle.Alloc(zeroBits, GCHandleType.Pinned);
+            byte[] bits = new byte[stride * height];
+            Array.Fill(bits, fill);
+            GCHandle handle = GCHandle.Alloc(bits, GCHandleType.Pinned);
             try
             {
                 return CreateBitmap(width, height, 1, 1, handle.AddrOfPinnedObject());
@@ -582,6 +575,16 @@ namespace BounceCursor
         [DllImport("user32.dll")] private static extern IntPtr CopyIcon(IntPtr hIcon);
         [DllImport("user32.dll")] private static extern bool DestroyIcon(IntPtr hIcon);
         [DllImport("user32.dll")] private static extern uint GetDpiForSystem();
+        [DllImport("user32.dll")] private static extern int GetSystemMetricsForDpi(int nIndex, uint dpi);
+        [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(POINT pt);
+        [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
+        [DllImport("user32.dll")] private static extern bool GetWindowBand(IntPtr hWnd, out uint pdwBand); // undocumented
+        [DllImport("shell32.dll")] private static extern int SHQueryUserNotificationState(out int pquns);
+        [DllImport("user32.dll")] private static extern bool GetCursorPos(out POINT lpPoint);
+        [DllImport("user32.dll")] private static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
+        [DllImport("shcore.dll")] private static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr LoadImage(IntPtr hInst, string name, uint type, int cx, int cy, uint fuLoad);
+        [DllImport("user32.dll")] private static extern IntPtr CopyImage(IntPtr h, uint type, int cx, int cy, uint flags);
 
         [StructLayout(LayoutKind.Sequential)]
         private struct BITMAP
